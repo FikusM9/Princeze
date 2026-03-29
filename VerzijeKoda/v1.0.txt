@@ -1,0 +1,225 @@
+Rezultat: 9.1
+
+🔹 Training Insurer_A_price...
+Insurer_A_price MAE: 4.98
+
+🔹 Training Insurer_B_price...
+Insurer_B_price MAE: 5.23
+
+🔹 Training Insurer_C_price...
+Insurer_C_price MAE: 4.02
+
+🔹 Training Insurer_D_price...
+Insurer_D_price MAE: 5.56
+
+🔹 Training Insurer_E_price...
+Insurer_E_price MAE: 11.48
+
+🔹 Training Insurer_F_price...
+Insurer_F_price MAE: 7.85
+
+🔹 Training Insurer_G_price...
+Insurer_G_price MAE: 3.24
+
+🔹 Training Insurer_H_price...
+Insurer_H_price MAE: 4.59
+
+🔹 Training Insurer_I_price...
+Insurer_I_price MAE: 10.35
+
+🔹 Training Insurer_J_price...
+Insurer_J_price MAE: 4.86
+
+🔹 Training Insurer_K_price...
+Insurer_K_price MAE: 7.83
+
+
+import pandas as pd  # rad sa tabelama
+import numpy as np   # numericke operacije i vektore
+from xgboost import XGBRegressor  # model za regresiju
+from lightgbm import LGBMRegressor  # model za regresiju
+from sklearn.model_selection import train_test_split  # podela podataka na trening i validaciju
+from sklearn.metrics import mean_absolute_error  # neka metricka funkcija
+
+# 1. Ucitavanje podataka
+
+train = pd.read_parquet("block1_train.parquet")
+test = pd.read_parquet("block2_test.parquet")
+
+#print(train.columns.tolist())
+
+print("Train shape:", train.shape)
+print("Test shape:", test.shape)
+
+
+# 2. TARGET COLUMNS, bira sve koji sadrze price
+
+price_cols = [col for col in train.columns if "price" in col]
+print("Price columns:", price_cols)
+
+# 3. PREPROCESSING FUNCTION
+
+def preprocess(df):
+    df = df.copy()
+
+    # Driver age
+    if "contractor_birthdate" in df.columns:
+        dob = pd.to_datetime(df["contractor_birthdate"], errors="coerce", dayfirst=True)
+        df["driver_age"] = 2026 - dob.dt.year
+        df["driver_age"] = df["driver_age"].clip(lower=16, upper=100)
+
+    # Car age (možeš koristiti vehicle_age direktno)
+    if "vehicle_age" in df.columns:
+        df["car_age"] = pd.to_numeric(df["vehicle_age"], errors="coerce").clip(lower=0, upper=40)
+    elif "vehicle_first_registration_date" in df.columns:
+        reg = pd.to_datetime(df["vehicle_first_registration_date"], errors="coerce", dayfirst=True)
+        df["car_age"] = 2026 - reg.dt.year
+        df["car_age"] = df["car_age"].clip(lower=0, upper=40)
+
+    # Risk driver
+    if "claim_free_years" in df.columns:
+        df["claim_free_years"] = pd.to_numeric(df["claim_free_years"], errors="coerce")
+        df["is_risky_driver"] = (df["claim_free_years"] < 0).astype(int)
+
+    # Power to weight ratio
+    if "vehicle_power" in df.columns and "vehicle_net_weight" in df.columns:
+        # napravi privremenu seriju gde su nule zamenjene sa NaN i dodaj +1
+        safe_weight = pd.to_numeric(df["vehicle_net_weight"], errors="coerce").replace(0, np.nan) + 1
+        df["power_to_weight"] = pd.to_numeric(df["vehicle_power"], errors="coerce") / safe_weight
+
+    # Value per year
+    if "vehicle_value_new" in df.columns and "car_age" in df.columns:
+        df["value_per_year"] = pd.to_numeric(df["vehicle_value_new"], errors="coerce") / (df["car_age"] + 1)
+
+    # Annual mileage
+    if "vehicle_planned_annual_mileage" in df.columns and "car_age" in df.columns:
+        df["mileage_per_year"] = pd.to_numeric(df["vehicle_planned_annual_mileage"], errors="coerce") / (df["car_age"] + 1)
+
+    # Coverage kao kategorija
+    if "coverage" in df.columns:
+        df["coverage"] = df["coverage"].astype("category")
+
+    return df
+
+
+
+# =========================
+# 4. APPLY PREPROCESSING
+# =========================
+
+train = preprocess(train)
+test = preprocess(test)
+
+
+# =========================
+# 5. SPLIT FEATURES / TARGET
+# =========================
+
+X = train.drop(columns=price_cols)
+X_test = test.copy()
+
+
+# =========================
+# 6. HANDLE CATEGORICALS - Label Encoding
+# =========================
+from sklearn.preprocessing import LabelEncoder
+
+cat_cols = X.select_dtypes(include=["object", "string", "category"]).columns
+
+for col in cat_cols:
+    le = LabelEncoder()
+    combined = pd.concat([X[col].astype(str), X_test[col].astype(str)])
+    le.fit(combined)
+    X[col] = le.transform(X[col].astype(str))
+    X_test[col] = le.transform(X_test[col].astype(str))
+
+# =========================
+# 7. HANDLE MISSING - samo numeričke
+# =========================
+num_cols = X.select_dtypes(include=[np.number]).columns
+
+for col in num_cols:
+    median = X[col].median()
+    X[col] = X[col].fillna(median)
+    X_test[col] = X_test[col].fillna(median)
+# =========================
+# 8. TRAIN MODELS
+# =========================
+
+models = {}
+scores = {}
+
+for col in price_cols:
+    print(f"\n🔹 Training {col}...")
+
+    mask = train[col].notnull()
+
+    y = train.loc[mask, col]
+    X_temp = X.loc[mask]
+
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_temp, y, test_size=0.2, random_state=42
+    )
+
+    # model = XGBRegressor(
+    #     n_estimators=300,  # ← smanji sa 2000
+    #     learning_rate=0.05,  # ← povećaj da kompenzuješ
+    #     max_depth=6,  # ← smanji sa 10
+    #     subsample=0.8,
+    #     colsample_bytree=0.8,
+    #     random_state=42,
+    #     n_jobs=-1,
+    #     tree_method="hist"
+    # )
+
+    model = XGBRegressor(
+        n_estimators=2000,
+        learning_rate=0.01,
+        max_depth=10,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=42,
+        n_jobs=-1,
+    )
+
+    # model = LGBMRegressor(
+    #     n_estimators=500,
+    #     learning_rate=0.05,
+    #     max_depth=-1,
+    #     random_state=42
+    # )
+
+    model.fit(X_train, y_train)
+
+    preds = model.predict(X_val)
+
+    mae = mean_absolute_error(y_val, preds)
+    print(f"{col} MAE: {mae:.2f}")
+
+    models[col] = model
+    scores[col] = mae
+
+
+# =========================
+# 9. PREDICTIONS
+# =========================
+
+preds_df = pd.DataFrame()
+preds_df["quote_id"] = test["quote_id"]
+
+for col in price_cols:
+    preds_df[col] = models[col].predict(X_test)
+
+
+
+# =========================
+# 10. SAVE SUBMISSION
+# =========================
+
+# Zaokruži predikcije na 2 decimale
+preds_df[price_cols] = preds_df[price_cols].round(2)
+
+
+preds_df.to_csv("submission_block4.csv", sep=";", index=False)
+
+print("\n✅ DONE! File saved as submission_block2.csv")
